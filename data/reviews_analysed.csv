@@ -1,4 +1,5 @@
 review_id,source,author,rating,body,app_version,date_posted,topics,sentiment,insight
+c796d944b6e16e724eaac556d5c5cfd31fa76d1fffefe4ea59f855965d5b2a1d,PlayStore,Naomi Nare,5,excellent,8.45.3,2026-12-25T12:56:52,"[""other""]",positive,User is highly satisfied with the app overall.
 2e875e6f1191af7fe160a45d9a7c97a8b353a37d58360bcebb1e3bcdca6e1054,PlayStore,Unicke Kauraisa,4,"so far, I'm happy. I'm new and still learning",8.45.3,2026-12-24T07:46:25,"[""other""]",positive,New user is satisfied with the app so far and is in the early stages of familiarization.
 fa0a3e1e080f271a343074e47e86c3a25682dc50ee81233606af614588106739,PlayStore,Irene Tait,5,very easy to use,8.45.3,2026-12-23T18:18:26,"[""other""]",positive,User finds the app straightforward and intuitive to navigate.
 d9fcf81c94f0c98e302d36b74d53e50368cda21f6e1ec374786c8a53eef01a29,PlayStore,Gwen Scott,5,always a great service and very helpful,8.45.3,2026-12-23T15:37:29,"[""customer_service""]",positive,User is satisfied with the app's service quality and the helpfulness of customer support.
