@@ -59,6 +59,7 @@ RATED_APPS = {
     "British Gas": {"AppStore": "6444313203", "PlayStore": "uk.co.britishgas.bgmobilenep"},
     "E.ON Next": {"AppStore": "1579039631", "PlayStore": "com.eonnextmobile.app"},
     "Fuse Energy": {"AppStore": "1618056244", "PlayStore": "com.fuseenergy"},
+    "EDF": {"AppStore": "404849554", "PlayStore": "com.edf.mobile"},
 }
 RATINGS_DAILY_CSV = "data/app_ratings_daily.csv"
 RATINGS_WEEKLY_CSV = "data/app_ratings_weekly.csv"
