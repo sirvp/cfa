@@ -176,7 +176,7 @@ def test_git_publish_commits_only_the_csv(tmp_path, monkeypatch):
     for name in ("data.csv", "staged.txt", "untracked.txt"):
         (tmp_path / "work" / name).write_text("1")
     git("add", "staged.txt")
-    run_pipeline.git_commit_and_push("data.csv")
+    run_pipeline.git_commit_and_push("data.csv", "missing.csv")
     run_pipeline.git_commit_and_push("data.csv")  # nothing new: must not fail
     assert git("ls-tree", "--name-only", "main", cwd="remote").split() == ["data.csv"]
     assert git("rev-list", "--count", "main", cwd="remote").strip() == "1"
@@ -187,6 +187,8 @@ def test_failed_scraper_makes_the_run_fail_but_still_publishes(conn, monkeypatch
     monkeypatch.setattr(sys, "argv", ["run_pipeline.py"])
     for name in ("run_ingest", "run_analysis", "run_anomaly_detection", "run_publish", "check_freshness"):
         monkeypatch.setattr(run_pipeline, name, lambda *a, name=name: calls.append((name, a)))
+
+    monkeypatch.setattr(run_pipeline.app_ratings, "update_ratings", lambda: None)
 
     def scraper(source):
         if source == "AppStore":

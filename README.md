@@ -46,7 +46,7 @@ python run_pipeline.py --no-push   # leaves the CSV uncommitted
 ```
 
 Steps: restore missing reviews from the published CSV, scrape, ingest, analyse, detect
-anomalies, publish, then check that every source is still producing reviews.
+anomalies, update the app rating comparison, publish, then check that every source is still producing reviews.
 
 A failed step does not stop the later ones, but the run exits with code 1, so GitHub
 Actions marks it as failed.
@@ -57,6 +57,20 @@ Actions marks it as failed.
 streamlit run dashboard.py   # reads data/reviews_analysed.csv
 pip install pytest && python -m pytest
 ```
+
+## App ratings vs competitors
+
+`app_ratings.py` runs daily and compares the apps in `config.RATED_APPS` using two measures:
+
+- **All-time rating** (`data/app_ratings_daily.csv`): the store's average of all star ratings.
+  Stores do not publish past values, so the history starts on the first run.
+- **Weekly rating**: average of all new star ratings in a week, with or without a review. Stores
+  do not list these, so it is worked out from the daily change in average and count.
+
+`data/app_ratings_weekly.csv` holds the weekly average of written reviews only, backfilled for 26
+weeks. It is shown separately, as unhappy users write more.
+
+To add a company, add its two app IDs to `RATED_APPS`.
 
 ## Sources
 

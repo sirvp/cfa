@@ -19,6 +19,7 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
+import competitor_view
 from config import CSV_EXPORT_PATH, MODEL_EFFORT, MODEL_NAME, STALE_AFTER_DAYS, TOPICS
 
 # ---------------------------------------------------------------------------
@@ -52,14 +53,6 @@ def load_data():
     return reviews
 
 
-df = load_data()
-
-# ---------------------------------------------------------------------------
-# Sidebar filters
-# ---------------------------------------------------------------------------
-
-st.sidebar.title("⚡ Filters")
-
 # Pill-button CSS — colour selected pill with the brand green
 st.markdown(
     """
@@ -86,6 +79,19 @@ st.markdown(
     """,
     unsafe_allow_html=True,
 )
+
+REVIEWS_VIEW, COMPETITOR_VIEW = "Customer reviews", "App ratings vs competitors"
+if st.sidebar.radio("View", [REVIEWS_VIEW, COMPETITOR_VIEW]) == COMPETITOR_VIEW:
+    competitor_view.render()
+    st.stop()  # the filters and charts below belong to the reviews view
+
+df = load_data()
+
+# ---------------------------------------------------------------------------
+# Sidebar filters
+# ---------------------------------------------------------------------------
+
+st.sidebar.title("⚡ Filters")
 
 sources = ["All"] + sorted(df["source"].unique().tolist())
 selected_source = st.sidebar.pills("Store", sources, default="All") or "All"

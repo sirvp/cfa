@@ -61,3 +61,14 @@ def test_api_failure_keeps_the_dashboard_up(api):
     app = run()
     assert "unavailable" in app.warning[0].value
     assert app.metric[0].label == "Total Reviews"
+
+
+def test_competitor_view(api):
+    app = run()
+    app.sidebar.radio[0].set_value("App ratings vs competitors").run()
+    assert not app.exception
+    assert app.metric[0].label == "All-time rating" and " of " in app.metric[0].delta
+    assert not api.prompts[1:]  # no AI summary is generated for this view
+    for store in ("App Store", "Google Play"):
+        app.main.button_group[0].set_value(store).run()
+        assert not app.exception

@@ -11,9 +11,10 @@ Daily sequence (run by .github/workflows/daily_pipeline.yml):
     2. Ingest  — loads new reviews into reviews.db
     3. Analyse — sends unprocessed reviews to Claude Haiku
     4. Detect  — flags anomalous topic spikes
-    5. Publish — exports DB to data/reviews_analysed.csv and git pushes to GitHub
+    5. Ratings — updates the app rating comparison with other energy companies
+    6. Publish — exports DB to data/reviews_analysed.csv and git pushes to GitHub
                  so Streamlit Cloud picks up the latest data
-    6. Check   — reports sources that have stopped producing reviews
+    7. Check   — reports sources that have stopped producing reviews
 
 A failure in one step does not stop the later ones, except that nothing is
 published if the restore failed. The exit code is 1 if anything failed, so
@@ -36,6 +37,7 @@ import anthropic
 import pandas as pd
 
 import analyse
+import app_ratings
 import db
 import detect_anomalies
 import ingest
@@ -43,6 +45,8 @@ from config import (
     ANTHROPIC_API_KEY,
     CSV_EXPORT_PATH,
     DB_PATH,
+    RATINGS_DAILY_CSV,
+    RATINGS_WEEKLY_CSV,
     SOURCES,
     STALE_AFTER_DAYS,
 )
@@ -144,7 +148,7 @@ def run_anomaly_detection(db_path: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Step 5 — Publish
+# Step 6 — Publish
 # ---------------------------------------------------------------------------
 
 
@@ -194,14 +198,14 @@ def export_to_csv(db_path: str, csv_path: str) -> int:
     return len(df)
 
 
-def git_commit_and_push(csv_path: str) -> None:
-    """Stage the updated CSV, commit, and push to origin/main.
+def git_commit_and_push(*csv_paths: str) -> None:
+    """Stage the updated CSV files, commit, and push to origin/main.
 
     This keeps the Streamlit Cloud deployment in sync — it reads the CSV
     since reviews.db is gitignored and never deployed.
 
     Args:
-        csv_path: Path to the CSV file to commit.
+        csv_paths: Paths of the CSV files to commit. Missing files are skipped.
     """
     def git(*args: str) -> None:
         result = subprocess.run(["git", *args], capture_output=True, text=True)
@@ -211,12 +215,13 @@ def git_commit_and_push(csv_path: str) -> None:
             )
         logger.info("git %s: OK", args[0])
 
-    git("add", csv_path)
-    if subprocess.run(["git", "diff", "--cached", "--quiet", "--", csv_path]).returncode == 0:
-        logger.info("No new reviews to commit.")
+    paths = [path for path in csv_paths if os.path.exists(path)]
+    git("add", *paths)
+    if subprocess.run(["git", "diff", "--cached", "--quiet", "--", *paths]).returncode == 0:
+        logger.info("No new data to commit.")
         return
-    # The explicit path keeps anything else that is staged out of the commit
-    git("commit", "-m", f"chore: daily review data refresh {date.today()}", "--", csv_path)
+    # The explicit paths keep anything else that is staged out of the commit
+    git("commit", "-m", f"chore: daily review data refresh {date.today()}", "--", *paths)
     git("push", "origin", "main")
 
 
@@ -224,11 +229,11 @@ def run_publish(db_path: str, csv_path: str, push: bool = True) -> None:
     """Export DB to CSV and push to GitHub so Streamlit Cloud updates."""
     rows = export_to_csv(db_path, csv_path)
     if rows > 0 and push:
-        git_commit_and_push(csv_path)
+        git_commit_and_push(csv_path, RATINGS_DAILY_CSV, RATINGS_WEEKLY_CSV)
 
 
 # ---------------------------------------------------------------------------
-# Step 6 — Check freshness
+# Step 7 — Check freshness
 # ---------------------------------------------------------------------------
 
 
@@ -285,6 +290,7 @@ def main() -> int:
             step(f"Ingest {source}", run_ingest, DB_PATH, source)
     step("Analyse", run_analysis, DB_PATH)
     step("Detect anomalies", run_anomaly_detection, DB_PATH)
+    step("Update app ratings", app_ratings.update_ratings)
     if restored:
         step("Publish", run_publish, DB_PATH, CSV_EXPORT_PATH, not args.no_push)
     step("Check freshness", check_freshness, DB_PATH)

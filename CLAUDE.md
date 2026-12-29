@@ -9,6 +9,7 @@ them to a Streamlit dashboard. See README.md for the pipeline.
 
 - `run_pipeline.py` — daily orchestrator, run by GitHub Actions; `--no-push` for local testing
 - `review_sources.py` — all App Store / Play Store fetching logic
+- `app_ratings.py`, `competitor_view.py` — app rating comparison: data collection and dashboard view
 - `db.py` — SQLite schema, and restore from the published CSV
 - `data/reviews_analysed.csv` — the source of truth; `reviews.db` is only a rebuildable cache
 

@@ -49,6 +49,23 @@ STALE_AFTER_DAYS = 21
 CSV_EXPORT_PATH = "data/reviews_analysed.csv"
 
 # ---------------------------------------------------------------------------
+# App rating comparison (app_ratings.py). To add a company, add its App Store ID
+# and Google Play package name here; its history is backfilled on the next run.
+# ---------------------------------------------------------------------------
+OWN_COMPANY = "ScottishPower"
+RATED_APPS = {
+    "ScottishPower": {"AppStore": "562202559", "PlayStore": "uk.co.scottishpower"},
+    "Octopus Energy": {"AppStore": "1093452209", "PlayStore": "energy.octopus.octopusenergy.android"},
+    "British Gas": {"AppStore": "6444313203", "PlayStore": "uk.co.britishgas.bgmobilenep"},
+    "E.ON Next": {"AppStore": "1579039631", "PlayStore": "com.eonnextmobile.app"},
+    "Fuse Energy": {"AppStore": "1618056244", "PlayStore": "com.fuseenergy"},
+}
+RATINGS_DAILY_CSV = "data/app_ratings_daily.csv"
+RATINGS_WEEKLY_CSV = "data/app_ratings_weekly.csv"
+RATINGS_BACKFILL_WEEKS = 26  # history fetched the first time an app is seen
+RATINGS_REFRESH_WEEKS = 4    # recent weeks re-read daily, as some reviews appear late
+
+# ---------------------------------------------------------------------------
 # Analysis
 # ---------------------------------------------------------------------------
 BATCH_SIZE = 25
