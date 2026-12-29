@@ -115,7 +115,8 @@ All tuneable constants live in `config.py`:
 | `BATCH_SIZE` | `25` | Reviews per progress batch |
 | `MAX_WORKERS` | `5` | Reviews analysed in parallel |
 | `ANOMALY_RATIO`, `ANOMALY_MIN_COUNT` | `2.5`, `8` | Spike thresholds |
-| `MODEL_NAME` | `claude-haiku-4-5-20251001` | Claude model used for analysis |
+| `MODEL_NAME` | `claude-haiku-5-5` | Claude model used for analysis and the dashboard summary |
+| `MODEL_EFFORT` | `low` | How much the model thinks before answering |
 | `DB_PATH` | `reviews.db` | SQLite database file path |
 | `TOPICS` | `[login, billing, app_crash, ...]` | Fixed topic taxonomy for analysis |
 

@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 
 import anthropic
 
-from config import ANTHROPIC_API_KEY, BATCH_SIZE, DB_PATH, MAX_WORKERS, MODEL_NAME, TOPICS
+from config import ANTHROPIC_API_KEY, BATCH_SIZE, DB_PATH, MAX_WORKERS, MODEL_EFFORT, MODEL_NAME, TOPICS
 from db import get_db_connection, initialise_db
 
 logging.basicConfig(
@@ -109,12 +109,16 @@ def call_claude(client: anthropic.Anthropic, prompt: str) -> str:
 
     Raises:
         anthropic.APIError: On any API-level failure.
+        ValueError: If the answer was refused or cut off.
     """
     message = client.messages.create(
         model=MODEL_NAME,
-        max_tokens=256,
+        max_tokens=2048,  # includes thinking, which is on by default
+        output_config={"effort": MODEL_EFFORT},
         messages=[{"role": "user", "content": prompt}],
     )
+    if message.stop_reason != "end_turn":
+        raise ValueError(f"Claude stopped early: {message.stop_reason}")
     return next(block.text for block in message.content if block.type == "text")
 
 

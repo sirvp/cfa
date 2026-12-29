@@ -19,7 +19,7 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
-from config import CSV_EXPORT_PATH, MODEL_NAME, STALE_AFTER_DAYS, TOPICS
+from config import CSV_EXPORT_PATH, MODEL_EFFORT, MODEL_NAME, STALE_AFTER_DAYS, TOPICS
 
 # ---------------------------------------------------------------------------
 # Page config
@@ -300,7 +300,8 @@ def generate_summary(prompt: str, _api_key: str) -> dict:
     """Ask Claude for the summary. Cached by prompt and shared by all visitors."""
     message = anthropic.Anthropic(api_key=_api_key).messages.create(
         model=MODEL_NAME,
-        max_tokens=1024,
+        max_tokens=4096,  # includes thinking, which is on by default
+        output_config={"effort": MODEL_EFFORT},
         messages=[{"role": "user", "content": prompt}],
     )
     text = next(block.text for block in message.content if block.type == "text")

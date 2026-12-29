@@ -2,7 +2,6 @@ import json
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace
 
 import anthropic
 import httpx2
@@ -81,11 +80,32 @@ def test_parse_response_filters_topics_and_rejects_bad_sentiment():
         analyse.parse_claude_response(json.dumps({**ANSWER, "sentiment": "angry"}))
 
 
-def test_call_claude_uses_the_text_block():
-    blocks = [SimpleNamespace(type="thinking"), SimpleNamespace(type="text", text="hi")]
-    client = SimpleNamespace(messages=SimpleNamespace(
-        create=lambda **kwargs: SimpleNamespace(content=blocks)))
-    assert analyse.call_claude(client, "x") == "hi"
+def claude_client(requests, stop_reason="end_turn"):
+    """A real SDK client whose HTTP layer returns a canned Haiku 5.5 style reply."""
+    def handler(request):
+        requests.append(json.loads(request.content))
+        return httpx2.Response(200, json={
+            "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-haiku-5-5",
+            "content": [{"type": "thinking", "thinking": "", "signature": "x"},
+                        {"type": "text", "text": "hi"}],
+            "stop_reason": stop_reason, "stop_sequence": None,
+            "usage": {"input_tokens": 1, "output_tokens": 1},
+        })
+    return anthropic.Anthropic(api_key="test", http_client=anthropic.DefaultHttpxClient(
+        transport=httpx2.MockTransport(handler)))
+
+
+def test_call_claude_request_and_thinking_block():
+    requests = []
+    assert analyse.call_claude(claude_client(requests), "x") == "hi"
+    assert requests[0]["model"] == "claude-haiku-5-5"
+    assert requests[0]["output_config"] == {"effort": "low"}
+
+
+@pytest.mark.parametrize("stop_reason", ["refusal", "max_tokens"])
+def test_call_claude_rejects_incomplete_answers(stop_reason):
+    with pytest.raises(ValueError, match=stop_reason):
+        analyse.call_claude(claude_client([], stop_reason), "x")
 
 
 def test_failed_reviews_are_retried_next_run(conn, monkeypatch):
