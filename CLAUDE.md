@@ -4,7 +4,15 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Overview
 
-Two pairs of scripts that scrape app reviews for the utility company and save them to a `Reviews/` output directory. Each scraper has a CSV variant and a JSON variant.
+Scrapes app reviews for the utility company, analyses them with Claude Haiku and publishes
+them to a Streamlit dashboard. See README.md for the pipeline.
+
+- `run_pipeline.py` — daily orchestrator, run by GitHub Actions; `--no-push` for local testing
+- `review_sources.py` — all App Store / Play Store fetching logic
+- `db.py` — SQLite schema, and restore from the published CSV
+- `data/reviews_analysed.csv` — the source of truth; `reviews.db` is only a rebuildable cache
+
+Tests: `python -m pytest`
 
 ## Running the scripts
 
@@ -22,7 +30,7 @@ The `Reviews/` directory is created automatically by the scripts if it does not 
 
 - `requests`, `beautifulsoup4` — for App Store scraping
 - `google-play-scraper` — for Play Store scraping
-- `pandas` — used in Play Store scripts
+- `pandas` — used by the pipeline and dashboard
 
 ## Key parameters (top of each script)
 
@@ -30,9 +38,14 @@ The `Reviews/` directory is created automatically by the scripts if it does not 
 |-----------|-------------|
 | `country` / `lang` / `region` | Store region (App Store uses `"gb"`, Play Store uses `"uk"`) |
 | `app_id` | `"562202559"` (App Store) / `"uk.co.scottishpower"` (Play Store) |
-| `review_count` / `count` | Max reviews to fetch |
 | `period` | Days of history to include (default: 180) |
 
 ## Script pairs
 
-The CSV and JSON variants are kept in sync — any change to scraping logic, filtering, or fields should be applied to both variants of the affected script.
+The CSV and JSON scraper scripts only hold parameters and pick the output format. Change
+scraping logic, filtering or fields in `review_sources.py`; change a parameter in both variants.
+
+## Review IDs
+
+`ingest.compute_review_id` hashes author + date + text. Changing how the scrapers parse or
+format any of those gives existing reviews new IDs, so check against the CSV first.

@@ -2,46 +2,49 @@
 run_pipeline.py — Orchestrates the full review intelligence pipeline.
 
 Usage:
-    python run_pipeline.py
+    python run_pipeline.py             # full run, publishes to GitHub
+    python run_pipeline.py --no-push   # same, but leaves the CSV uncommitted
 
-Daily sequence (run automatically via Windows Task Scheduler):
-    1. Scrape  — runs both scraper scripts to pull fresh reviews into Reviews/
-    2. Ingest  — loads the latest JSON files into reviews.db (cursor-incremental)
+Daily sequence (run by .github/workflows/daily_pipeline.yml):
+    0. Restore — adds any published reviews missing from reviews.db
+    1. Scrape  — runs the scraper of every enabled source
+    2. Ingest  — loads new reviews into reviews.db
     3. Analyse — sends unprocessed reviews to Claude Haiku
     4. Detect  — flags anomalous topic spikes
     5. Publish — exports DB to data/reviews_analysed.csv and git pushes to GitHub
                  so Streamlit Cloud picks up the latest data
+    6. Check   — reports sources that have stopped producing reviews
 
-Each step is wrapped in a try/except; a failure in one step does not
-prevent the remaining steps from running.
+A failure in one step does not stop the later ones, except that nothing is
+published if the restore failed. The exit code is 1 if anything failed, so
+GitHub Actions marks the run red.
 
 Requires environment variable: ANTHROPIC_API_KEY
 """
 
+import argparse
 import glob
 import logging
 import os
 import sqlite3
 import subprocess
 import sys
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import anthropic
 import pandas as pd
 
 import analyse
+import db
 import detect_anomalies
 import ingest
 from config import (
     ANTHROPIC_API_KEY,
-    APPSTORE_JSON_GLOB,
-    APPSTORE_SCRAPER,
     CSV_EXPORT_PATH,
     DB_PATH,
-    PLAYSTORE_JSON_GLOB,
-    PLAYSTORE_SCRAPER,
-    TRUSTPILOT_JSON_GLOB,
-    TRUSTPILOT_SCRAPER,
+    SOURCES,
+    STALE_AFTER_DAYS,
 )
 
 logging.basicConfig(
@@ -77,113 +80,64 @@ def find_latest_json(pattern: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Step 1 — Scrape
+# Steps 0-4
 # ---------------------------------------------------------------------------
 
 
-def run_scrapers() -> None:
-    """Run both scraper scripts to pull fresh reviews from each store.
-
-    Each scraper writes a dated JSON file into the Reviews/ directory.
-    Failures are logged but do not abort the pipeline — stale files from
-    a previous run will still be ingested.
-
-    Args: none
-    """
-    for script in (APPSTORE_SCRAPER, PLAYSTORE_SCRAPER, TRUSTPILOT_SCRAPER):
-        logger.info("Running scraper: %s", script)
-        result = subprocess.run(
-            [sys.executable, script],
-            capture_output=True,
-            text=True,
-        )
-        if result.returncode == 0:
-            logger.info("%s completed. %s", script, result.stdout.strip())
-        else:
-            logger.error(
-                "%s failed (exit %d):\n%s",
-                script,
-                result.returncode,
-                result.stderr.strip(),
-            )
-
-
-# ---------------------------------------------------------------------------
-# Step 2 — Ingest
-# ---------------------------------------------------------------------------
-
-
-def run_ingest(db_path: str) -> None:
-    """Ingest the latest scraped JSON files into SQLite.
-
-    Finds the most recently modified file for each source, then uses the
-    ingestion cursor to insert only reviews newer than the last run.
-
-    Args:
-        db_path: Path to the SQLite database file.
-    """
-    conn = ingest.get_db_connection(db_path)
+def run_restore(db_path: str, csv_path: str) -> None:
+    """Create the database if needed and add published reviews it is missing."""
+    conn = db.get_db_connection(db_path)
     try:
-        ingest.initialise_db(conn)
-        for glob_pattern, source in [
-            (APPSTORE_JSON_GLOB, "AppStore"),
-            (PLAYSTORE_JSON_GLOB, "PlayStore"),
-            (TRUSTPILOT_JSON_GLOB, "Trustpilot"),
-        ]:
-            try:
-                file_path = find_latest_json(glob_pattern)
-                logger.info("Ingesting %s from %s", source, file_path)
-                count = ingest.ingest_source(file_path, source, conn)
-                logger.info("Ingested %d new %s reviews.", count, source)
-            except Exception as exc:
-                logger.error("Ingest failed for %s: %s", source, exc)
+        db.initialise_db(conn)
+        db.restore_from_csv(conn, csv_path)
     finally:
         conn.close()
 
 
-# ---------------------------------------------------------------------------
-# Step 3 — Analyse
-# ---------------------------------------------------------------------------
+def run_scraper(source: str) -> None:
+    """Run one scraper script. Raises RuntimeError if it fails."""
+    script = SOURCES[source]["scraper"]
+    logger.info("Running scraper: %s", script)
+    result = subprocess.run(
+        [sys.executable, script], capture_output=True, text=True, timeout=600
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"{script} exited {result.returncode}: {result.stderr.strip()[-1000:]}")
+    logger.info("%s completed. %s", script, result.stdout.strip())
+
+
+def run_ingest(db_path: str, source: str) -> None:
+    """Ingest the latest scraped file of one source."""
+    conn = db.get_db_connection(db_path)
+    try:
+        ingest.ingest_source(find_latest_json(SOURCES[source]["glob"]), source, conn)
+    finally:
+        conn.close()
 
 
 def run_analysis(db_path: str) -> None:
     """Send unprocessed reviews to Claude Haiku and write insights to the DB.
 
-    Args:
-        db_path: Path to the SQLite database file.
+    Failed reviews are retried on the next run, so a few are tolerated.
+    Raises RuntimeError when most of them fail.
     """
     if not ANTHROPIC_API_KEY:
-        logger.error(
-            "ANTHROPIC_API_KEY is not set — skipping analysis. "
-            "Export it before running: export ANTHROPIC_API_KEY=sk-ant-..."
-        )
-        return
+        raise RuntimeError("ANTHROPIC_API_KEY is not set")
 
-    client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
-    conn = analyse.get_db_connection(db_path)
+    conn = db.get_db_connection(db_path)
     try:
-        analyse.initialise_db(conn)
-        analyse.run_analysis(conn, client)
-    except anthropic.AuthenticationError:
-        logger.error("Anthropic authentication failed — check ANTHROPIC_API_KEY.")
+        client = anthropic.Anthropic(api_key=ANTHROPIC_API_KEY)
+        success, failure = analyse.run_analysis(conn, client)
     finally:
         conn.close()
-
-
-# ---------------------------------------------------------------------------
-# Step 4 — Detect anomalies
-# ---------------------------------------------------------------------------
+    if failure > success:
+        raise RuntimeError(f"{failure} of {success + failure} reviews could not be analysed")
 
 
 def run_anomaly_detection(db_path: str) -> None:
-    """Check for unusual topic volume spikes and write to anomaly_log.
-
-    Args:
-        db_path: Path to the SQLite database file.
-    """
-    conn = detect_anomalies.get_db_connection(db_path)
+    """Check for unusual topic volume spikes and write to anomaly_log."""
+    conn = db.get_db_connection(db_path)
     try:
-        detect_anomalies.initialise_db(conn)
         detect_anomalies.run_detection(conn)
     finally:
         conn.close()
@@ -207,6 +161,9 @@ def export_to_csv(db_path: str, csv_path: str) -> int:
 
     Returns:
         Number of rows written.
+
+    Raises:
+        RuntimeError: If the export would shrink the published dataset.
     """
     conn = sqlite3.connect(db_path)
     try:
@@ -226,8 +183,13 @@ def export_to_csv(db_path: str, csv_path: str) -> int:
     finally:
         conn.close()
 
+    if os.path.exists(csv_path):
+        published = len(pd.read_csv(csv_path, usecols=["review_id"]))
+        if len(df) < published:
+            raise RuntimeError(f"Export has {len(df)} rows but {published} are published")
+
     Path(csv_path).parent.mkdir(parents=True, exist_ok=True)
-    df.to_csv(csv_path, index=False)
+    df.to_csv(csv_path, index=False, lineterminator="\n")
     logger.info("Exported %d rows to %s", len(df), csv_path)
     return len(df)
 
@@ -241,43 +203,53 @@ def git_commit_and_push(csv_path: str) -> None:
     Args:
         csv_path: Path to the CSV file to commit.
     """
-    from datetime import date
-    today = date.today().isoformat()
+    def git(*args: str) -> None:
+        result = subprocess.run(["git", *args], capture_output=True, text=True)
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"git {args[0]} failed: {(result.stderr or result.stdout).strip()}"
+            )
+        logger.info("git %s: OK", args[0])
 
-    cmds = [
-        ["git", "add", csv_path],
-        ["git", "commit", "-m", f"chore: daily review data refresh {today}"],
-        ["git", "push", "origin", "main"],
-    ]
-    for cmd in cmds:
-        result = subprocess.run(cmd, capture_output=True, text=True)
-        if result.returncode == 0:
-            logger.info("git %s: OK", cmd[1])
-        else:
-            # 'nothing to commit' exits non-zero but is not an error
-            if "nothing to commit" in result.stdout + result.stderr:
-                logger.info("git commit: nothing new to commit.")
-            else:
-                logger.error(
-                    "git %s failed (exit %d): %s",
-                    cmd[1],
-                    result.returncode,
-                    result.stderr.strip(),
-                )
+    git("add", csv_path)
+    if subprocess.run(["git", "diff", "--cached", "--quiet", "--", csv_path]).returncode == 0:
+        logger.info("No new reviews to commit.")
+        return
+    # The explicit path keeps anything else that is staged out of the commit
+    git("commit", "-m", f"chore: daily review data refresh {date.today()}", "--", csv_path)
+    git("push", "origin", "main")
 
 
-def run_publish(db_path: str, csv_path: str) -> None:
-    """Export DB to CSV and push to GitHub so Streamlit Cloud updates.
-
-    Args:
-        db_path: Path to the SQLite database file.
-        csv_path: Destination CSV path.
-    """
+def run_publish(db_path: str, csv_path: str, push: bool = True) -> None:
+    """Export DB to CSV and push to GitHub so Streamlit Cloud updates."""
     rows = export_to_csv(db_path, csv_path)
-    if rows > 0:
+    if rows > 0 and push:
         git_commit_and_push(csv_path)
-    else:
-        logger.warning("No analysed rows to export — skipping git push.")
+
+
+# ---------------------------------------------------------------------------
+# Step 6 — Check freshness
+# ---------------------------------------------------------------------------
+
+
+def check_freshness(db_path: str) -> None:
+    """Raise RuntimeError if an enabled source has no recent reviews."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=STALE_AFTER_DAYS)).isoformat()
+    conn = db.get_db_connection(db_path)
+    try:
+        latest = dict(
+            conn.execute("SELECT source, MAX(date_posted) FROM raw_reviews GROUP BY source")
+            .fetchall()
+        )
+    finally:
+        conn.close()
+    stale = [
+        f"{source} (latest: {latest.get(source, 'never')})"
+        for source, cfg in SOURCES.items()
+        if cfg["enabled"] and latest.get(source, "") < cutoff
+    ]
+    if stale:
+        raise RuntimeError(f"No reviews in {STALE_AFTER_DAYS} days from: {', '.join(stale)}")
 
 
 # ---------------------------------------------------------------------------
@@ -285,42 +257,44 @@ def run_publish(db_path: str, csv_path: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-def main() -> None:
-    """Run the full daily pipeline: scrape → ingest → analyse → detect → publish."""
+def main() -> int:
+    """Run the full daily pipeline. Returns the process exit code."""
+    parser = argparse.ArgumentParser(description="Run the review intelligence pipeline.")
+    parser.add_argument("--no-push", action="store_true",
+                        help="export the CSV but do not commit or push it")
+    args = parser.parse_args()
+
+    failed: list[str] = []
+
+    def step(name: str, func, *func_args) -> bool:
+        logger.info("--- %s", name)
+        try:
+            func(*func_args)
+            return True
+        except Exception as exc:
+            logger.error("%s failed: %s", name, exc)
+            failed.append(name)
+            return False
+
     logger.info("=== Review Intelligence Pipeline ===")
+    restored = step("Restore", run_restore, DB_PATH, CSV_EXPORT_PATH)
+    for source, cfg in SOURCES.items():
+        if not cfg["enabled"]:
+            logger.info("--- %s is disabled in config.py, skipping", source)
+        elif step(f"Scrape {source}", run_scraper, source):
+            step(f"Ingest {source}", run_ingest, DB_PATH, source)
+    step("Analyse", run_analysis, DB_PATH)
+    step("Detect anomalies", run_anomaly_detection, DB_PATH)
+    if restored:
+        step("Publish", run_publish, DB_PATH, CSV_EXPORT_PATH, not args.no_push)
+    step("Check freshness", check_freshness, DB_PATH)
 
-    logger.info("Step 1/5: Scraping fresh reviews")
-    try:
-        run_scrapers()
-    except Exception as exc:
-        logger.error("Scrape step failed: %s", exc)
-
-    logger.info("Step 2/5: Ingesting reviews")
-    try:
-        run_ingest(DB_PATH)
-    except Exception as exc:
-        logger.error("Ingest step failed: %s", exc)
-
-    logger.info("Step 3/5: Analysing reviews")
-    try:
-        run_analysis(DB_PATH)
-    except Exception as exc:
-        logger.error("Analysis step failed: %s", exc)
-
-    logger.info("Step 4/5: Detecting anomalies")
-    try:
-        run_anomaly_detection(DB_PATH)
-    except Exception as exc:
-        logger.error("Anomaly detection step failed: %s", exc)
-
-    logger.info("Step 5/5: Publishing to GitHub")
-    try:
-        run_publish(DB_PATH, CSV_EXPORT_PATH)
-    except Exception as exc:
-        logger.error("Publish step failed: %s", exc)
-
+    if failed:
+        logger.error("=== Pipeline finished with failures: %s ===", ", ".join(failed))
+        return 1
     logger.info("=== Pipeline complete ===")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

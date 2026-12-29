@@ -1,12 +1,14 @@
-# Scraper dependencies (existing)
-requests
-beautifulsoup4
-google-play-scraper
-pandas
+# Upper bounds stop a new major version from breaking the unattended daily run
 
-# Pipeline dependencies
-anthropic
+# Scrapers
+requests>=2.32,<3
+beautifulsoup4>=4.13,<5
+google-play-scraper>=1.2.7,<2
+
+# Pipeline
+anthropic>=1,<3
+pandas>=2.2,<4
 
 # Dashboard
-streamlit
-plotly
+streamlit>=1.50,<2
+plotly>=6,<8

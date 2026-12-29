@@ -25,3 +25,7 @@ logs/
 
 # Batch script contains API key — never commit
 run_daily.bat
+
+# Database backups and SQLite side files
+reviews.db-*
+reviews.db.bak*

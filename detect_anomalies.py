@@ -4,10 +4,10 @@ detect_anomalies.py — Detect unusual spikes in review topic volume.
 Usage:
     python detect_anomalies.py
 
-For each topic in config.TOPICS, computes the 7-day rolling hourly average
-from the insights table and flags any topic whose count in the last 1 hour
-exceeds twice that average. Anomalies are printed to the console and written
-to the anomaly_log table.
+For each topic and source, compares the number of reviews posted in the last
+7 days with the weekly average of the 4 weeks before that (thresholds are in
+config.py). Anomalies are printed, written to the anomaly_log table and, when
+SLACK_WEBHOOK_URL is set, sent to Slack.
 
 SQLite's json_each() function (available since SQLite 3.38) is used to
 unnest the topics JSON array stored in the insights table.
@@ -17,8 +17,10 @@ import logging
 import sqlite3
 from datetime import datetime, timezone
 
-import config
-from config import DB_PATH, TOPICS
+import requests
+
+from config import ANOMALY_MIN_COUNT, ANOMALY_RATIO, DB_PATH, SLACK_WEBHOOK_URL, TOPICS
+from db import get_db_connection, initialise_db
 
 logging.basicConfig(
     level=logging.INFO,
@@ -28,122 +30,30 @@ logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
-# Database helpers (duplicated for standalone runnability)
-# ---------------------------------------------------------------------------
-
-
-def get_db_connection(db_path: str) -> sqlite3.Connection:
-    """Open a SQLite connection with WAL mode and Row factory enabled.
-
-    Args:
-        db_path: Filesystem path to the SQLite database file.
-
-    Returns:
-        An open sqlite3.Connection instance.
-    """
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    return conn
-
-
-def initialise_db(conn: sqlite3.Connection) -> None:
-    """Create the insights and anomaly_log tables if they do not exist.
-
-    Safe to call on every run — uses CREATE TABLE IF NOT EXISTS.
-
-    Args:
-        conn: An open SQLite connection.
-    """
-    conn.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS insights (
-            review_id    TEXT NOT NULL,
-            source       TEXT NOT NULL,
-            topics       TEXT NOT NULL,
-            sentiment    TEXT NOT NULL,
-            insight      TEXT NOT NULL,
-            processed_at TEXT NOT NULL,
-            PRIMARY KEY (review_id, source)
-        );
-
-        CREATE TABLE IF NOT EXISTS anomaly_log (
-            id            INTEGER PRIMARY KEY AUTOINCREMENT,
-            topic         TEXT    NOT NULL,
-            source        TEXT    NOT NULL,
-            current_count INTEGER NOT NULL,
-            expected_avg  REAL    NOT NULL,
-            detected_at   TEXT    NOT NULL
-        );
-        """
-    )
-    conn.commit()
-
-
-# ---------------------------------------------------------------------------
 # Volume queries
 # ---------------------------------------------------------------------------
 
 
-def compute_rolling_average(
-    conn: sqlite3.Connection, topic: str
-) -> dict[str, float]:
-    """Compute the 7-day rolling hourly average volume for a topic per source.
+def get_topic_volumes(conn: sqlite3.Connection, topic: str) -> dict[str, tuple[int, float]]:
+    """Return {source: (last-7-day count, prior 4-week weekly average)} for a topic.
 
-    Uses SQLite's json_each() to unnest the topics JSON array in each row,
-    then counts occurrences in the last 7 days and divides by 168 (7 × 24).
-
-    Args:
-        conn: An open SQLite connection.
-        topic: A topic string from config.TOPICS.
-
-    Returns:
-        Dict mapping source name to hourly average, e.g.
-        {"AppStore": 0.42, "PlayStore": 1.1}
+    Uses the date a review was posted, not the date it was analysed: the pipeline
+    runs once a day, so analysis times say nothing about customer behaviour.
     """
     rows = conn.execute(
         """
-        SELECT
-            i.source,
-            COUNT(*) * 1.0 / (7 * 24) AS hourly_avg
-        FROM insights i, json_each(i.topics) je
+        SELECT r.source,
+               SUM(r.date_posted >= strftime('%Y-%m-%dT%H:%M:%S', 'now', '-7 days')) AS current,
+               SUM(r.date_posted <  strftime('%Y-%m-%dT%H:%M:%S', 'now', '-7 days')) / 4.0 AS weekly_avg
+        FROM raw_reviews r
+        JOIN insights i USING (review_id, source), json_each(i.topics) je
         WHERE je.value = ?
-          AND i.processed_at >= datetime('now', '-7 days')
-        GROUP BY i.source
+          AND r.date_posted >= strftime('%Y-%m-%dT%H:%M:%S', 'now', '-35 days')
+        GROUP BY r.source
         """,
         (topic,),
     ).fetchall()
-    return {row["source"]: row["hourly_avg"] for row in rows}
-
-
-def get_last_hour_counts(
-    conn: sqlite3.Connection, topic: str
-) -> dict[str, int]:
-    """Count how many insights for a topic were written in the last 1 hour.
-
-    Uses SQLite's json_each() to unnest the topics JSON array.
-
-    Args:
-        conn: An open SQLite connection.
-        topic: A topic string from config.TOPICS.
-
-    Returns:
-        Dict mapping source name to count, e.g.
-        {"AppStore": 0, "PlayStore": 3}
-    """
-    rows = conn.execute(
-        """
-        SELECT
-            i.source,
-            COUNT(*) AS cnt
-        FROM insights i, json_each(i.topics) je
-        WHERE je.value = ?
-          AND i.processed_at >= datetime('now', '-1 hour')
-        GROUP BY i.source
-        """,
-        (topic,),
-    ).fetchall()
-    return {row["source"]: row["cnt"] for row in rows}
+    return {row["source"]: (row["current"], row["weekly_avg"]) for row in rows}
 
 
 # ---------------------------------------------------------------------------
@@ -151,49 +61,24 @@ def get_last_hour_counts(
 # ---------------------------------------------------------------------------
 
 
-def detect_anomalies_for_topic(
-    conn: sqlite3.Connection, topic: str
-) -> list[dict]:
-    """Detect anomalies for a single topic across all sources.
+def detect_anomalies_for_topic(conn: sqlite3.Connection, topic: str) -> list[dict]:
+    """Return one anomaly dict per source where the topic is spiking.
 
-    An anomaly is raised when:
-        current_count (last 1 h) > 2 × expected_avg (7-day rolling hourly)
-
-    The expected_avg guard (> 0) prevents false alarms when there is no
-    7-day history baseline for a source.
-
-    Args:
-        conn: An open SQLite connection.
-        topic: A topic string from config.TOPICS.
-
-    Returns:
-        List of anomaly dicts, one per flagged (topic, source) combination.
-        Each dict has: topic, source, current_count, expected_avg, detected_at.
+    Sources with no reviews on the topic in the prior 4 weeks are skipped, as
+    there is no baseline to compare with.
     """
-    averages = compute_rolling_average(conn, topic)
-    counts = get_last_hour_counts(conn, topic)
-
     detected_at = datetime.now(timezone.utc).isoformat()
-    anomalies = []
-
-    # Check all sources that have a recent count
-    all_sources = set(averages.keys()) | set(counts.keys())
-    for source in all_sources:
-        current_count = counts.get(source, 0)
-        expected_avg = averages.get(source, 0.0)
-
-        if expected_avg > 0 and current_count > 2 * expected_avg:
-            anomalies.append(
-                {
-                    "topic": topic,
-                    "source": source,
-                    "current_count": current_count,
-                    "expected_avg": expected_avg,
-                    "detected_at": detected_at,
-                }
-            )
-
-    return anomalies
+    return [
+        {
+            "topic": topic,
+            "source": source,
+            "current_count": current,
+            "expected_avg": average,
+            "detected_at": detected_at,
+        }
+        for source, (current, average) in get_topic_volumes(conn, topic).items()
+        if average > 0 and current >= ANOMALY_MIN_COUNT and current > ANOMALY_RATIO * average
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -228,30 +113,20 @@ def write_anomaly(conn: sqlite3.Connection, anomaly: dict) -> None:
 
 
 def send_alert(anomaly: dict) -> None:
-    """Placeholder for external alerting (e.g. Slack webhook).
-
-    To activate Slack alerts:
-    1. Set the SLACK_WEBHOOK_URL environment variable.
-    2. Uncomment the requests block below.
-
-    Args:
-        anomaly: Dict with anomaly details (topic, source, counts, detected_at).
-    """
-    # import requests
-    # if config.SLACK_WEBHOOK_URL:
-    #     ratio = anomaly["current_count"] / anomaly["expected_avg"]
-    #     payload = {
-    #         "text": (
-    #             f":rotating_light: *Review anomaly detected*\n"
-    #             f"Topic: `{anomaly['topic']}`  |  Source: {anomaly['source']}\n"
-    #             f"Last 1h: {anomaly['current_count']}  |  "
-    #             f"7-day avg: {anomaly['expected_avg']:.2f}/h  |  "
-    #             f"Ratio: {ratio:.1f}x\n"
-    #             f"Detected at: {anomaly['detected_at']}"
-    #         )
-    #     }
-    #     requests.post(config.SLACK_WEBHOOK_URL, json=payload, timeout=5)
-    pass
+    """Post an anomaly to Slack if SLACK_WEBHOOK_URL is set. Never raises."""
+    if not SLACK_WEBHOOK_URL:
+        return
+    text = (
+        f":rotating_light: *Review anomaly detected*\n"
+        f"Topic: `{anomaly['topic']}`  |  Source: {anomaly['source']}\n"
+        f"Last 7 days: {anomaly['current_count']}  |  "
+        f"Usual week: {anomaly['expected_avg']:.1f}"
+    )
+    try:
+        requests.post(SLACK_WEBHOOK_URL, json={"text": text}, timeout=5).raise_for_status()
+    except requests.RequestException as exc:
+        # The exception text can contain the webhook URL, which is a secret.
+        logger.error("Slack alert failed: %s", type(exc).__name__)
 
 
 def print_anomaly(anomaly: dict) -> None:
@@ -265,8 +140,8 @@ def print_anomaly(anomaly: dict) -> None:
         f"\nANOMALY DETECTED\n"
         f"  Topic:         {anomaly['topic']}\n"
         f"  Source:        {anomaly['source']}\n"
-        f"  Last 1h count: {anomaly['current_count']}\n"
-        f"  Expected avg:  {anomaly['expected_avg']:.2f} per hour (7-day rolling)\n"
+        f"  Last 7 days:   {anomaly['current_count']}\n"
+        f"  Expected avg:  {anomaly['expected_avg']:.1f} per week (prior 4 weeks)\n"
         f"  Ratio:         {ratio:.1f}x\n"
         f"  Detected at:   {anomaly['detected_at']}"
     )

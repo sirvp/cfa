@@ -1,0 +1,2 @@
+# Review text contains newlines; keep them identical on every platform
+data/*.csv text eol=lf

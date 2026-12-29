@@ -5,11 +5,13 @@ Run with:
     streamlit run dashboard.py
 """
 
+import base64
 import json
 import os
-import sqlite3
+import re
 from collections import Counter
 from datetime import timedelta
+from html import escape
 
 import anthropic
 import pandas as pd
@@ -17,12 +19,7 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
-DB_PATH = "reviews.db"
-CSV_PATH = "data/reviews_analysed.csv"
-TOPICS = [
-    "login", "billing", "app_crash", "smart_meter",
-    "customer_service", "outage", "account", "other",
-]
+from config import CSV_EXPORT_PATH, MODEL_NAME, STALE_AFTER_DAYS, TOPICS
 
 # ---------------------------------------------------------------------------
 # Page config
@@ -44,27 +41,11 @@ st.set_page_config(
 
 @st.cache_data(ttl=60)
 def load_data():
-    if os.path.exists(DB_PATH):
-        conn = sqlite3.connect(DB_PATH)
-        reviews = pd.read_sql_query(
-            """
-            SELECT r.review_id, r.source, r.author, r.rating, r.body,
-                   r.app_version, r.date_posted,
-                   i.topics, i.sentiment, i.insight
-            FROM raw_reviews r
-            LEFT JOIN insights i USING (review_id, source)
-            WHERE r.is_processed = 1
-            ORDER BY r.date_posted DESC
-            """,
-            conn,
-        )
-        conn.close()
-    else:
-        reviews = pd.read_csv(CSV_PATH)
-
+    # Always the published CSV: a local reviews.db can be months out of date
+    reviews = pd.read_csv(CSV_EXPORT_PATH, keep_default_na=False, na_values={"rating": [""]})
     reviews["date_posted"] = pd.to_datetime(reviews["date_posted"])
     reviews["date"] = reviews["date_posted"].dt.date
-    reviews["week"] = reviews["date_posted"].dt.to_period("W").apply(lambda p: p.start_time)
+    reviews["week"] = reviews["date_posted"].dt.to_period("W").dt.start_time
     reviews["topics_list"] = reviews["topics"].apply(
         lambda t: json.loads(t) if t else ["other"]
     )
@@ -84,19 +65,19 @@ st.markdown(
     """
     <style>
     /* Selected pill */
-    div[data-testid="stPills"] button[aria-selected="true"] {
+    div[data-testid="stButtonGroup"] button[aria-checked="true"] {
         background-color: #486a14 !important;
         color: #ffffff !important;
         border-color: #486a14 !important;
         font-weight: 600;
     }
     /* Unselected pill */
-    div[data-testid="stPills"] button[aria-selected="false"] {
+    div[data-testid="stButtonGroup"] button[aria-checked="false"] {
         background-color: #ffffff;
         color: #2d2d2d;
         border-color: #d1d5db;
     }
-    div[data-testid="stPills"] button[aria-selected="false"]:hover {
+    div[data-testid="stButtonGroup"] button[aria-checked="false"]:hover {
         background-color: #eff3e8;
         border-color: #486a14;
         color: #486a14;
@@ -124,18 +105,27 @@ default_start = max(min_date, max_date - timedelta(days=6))  # last 7 days by de
 date_range = st.sidebar.date_input("Date range", value=(default_start, max_date), min_value=min_date, max_value=max_date)
 
 # Apply filters
-filtered = df.copy()
-if selected_source != "All":
-    filtered = filtered[filtered["source"] == selected_source]
-if selected_sentiment != "All":
-    filtered = filtered[filtered["sentiment"] == selected_sentiment]
-if selected_rating != "All":
-    filtered = filtered[filtered["rating"] == int(selected_rating)]
-if selected_topics:
-    filtered = filtered[filtered["topics_list"].apply(lambda t: any(topic in t for topic in selected_topics))]
+
+
+def apply_filters(frame: pd.DataFrame) -> pd.DataFrame:
+    """Apply every sidebar filter except the date range."""
+    if selected_source != "All":
+        frame = frame[frame["source"] == selected_source]
+    if selected_sentiment != "All":
+        frame = frame[frame["sentiment"] == selected_sentiment]
+    if selected_rating != "All":
+        frame = frame[frame["rating"] == int(selected_rating)]
+    if selected_topics:
+        wanted = set(selected_topics)
+        frame = frame[[not wanted.isdisjoint(t) for t in frame["topics_list"]]]
+    return frame
+
+
+matching = apply_filters(df)
+filtered = matching
 if len(date_range) == 2:
     start, end = date_range
-    filtered = filtered[(filtered["date"].astype(str) >= str(start)) & (filtered["date"].astype(str) <= str(end))]
+    filtered = matching[matching["date"].between(start, end)]
 
 # ---------------------------------------------------------------------------
 # Header
@@ -163,15 +153,21 @@ ACORN_SVG = """
   <path d="M13 47 Q40 52 67 47" stroke="#7a3c10" stroke-width="1.5" fill="none" opacity="0.45"/>
 </svg>
 """
+# st.html strips inline <svg>, so embed it as an image
+ACORN_B64 = base64.b64encode(ACORN_SVG.strip().encode()).decode()
 
 st.html(
     f'<div style="display:flex;align-items:center;gap:14px;margin-bottom:2px">'
-    f'{ACORN_SVG}'
+    f'<img alt="" width="54" height="54" src="data:image/svg+xml;base64,{ACORN_B64}">'
     f'<span style="font-size:2.1rem;font-weight:700;color:#2d2d2d;letter-spacing:-0.5px">'
     f'Acorn &mdash; Customer Insights'
     f'</span></div>'
 )
 st.caption(f"Data from {min_date} to {max_date} · {len(df)} total reviews analysed")
+latest_by_source = df.groupby("source")["date_posted"].max()
+for name, latest in latest_by_source.items():
+    if (latest_by_source.max() - latest).days > STALE_AFTER_DAYS:
+        st.caption(f"⚠️ No {name} reviews collected since {latest.date()}")
 
 # ---------------------------------------------------------------------------
 # KPI row
@@ -213,14 +209,7 @@ def period_stats(frame: pd.DataFrame) -> dict:
     if frame.empty:
         return {}
 
-    topic_counts: Counter = Counter()
-    topic_sentiment: dict[str, Counter] = {t: Counter() for t in TOPICS}
-    for _, row in frame.iterrows():
-        for t in row["topics_list"]:
-            topic_counts[t] += 1
-            if row["sentiment"]:
-                topic_sentiment.get(t, Counter())[row["sentiment"]] += 1
-
+    topic_counts = Counter(t for topics in frame["topics_list"] for t in topics)
     sentiment_counts = frame["sentiment"].value_counts().to_dict()
     avg_r = frame["rating"].mean()
 
@@ -248,7 +237,7 @@ def build_summary_prompt(current: dict, prior: dict, current_range: str, prior_r
             f"  Avg rating: {stats['avg_rating'] or 'N/A'}",
             f"  Sentiment: {stats['sentiment']}",
             f"  Topics (by mention count): {stats['topics']}",
-            f"  Sample insights (up to 30):",
+            "  Sample insights (up to 30):",
         ]
         for ins in stats.get("sample_insights", []):
             lines.append(f"    - {ins}")
@@ -291,23 +280,13 @@ st.subheader("Executive Summary")
 # Derive the prior period (same length, immediately before the selected range)
 if len(date_range) == 2:
     sel_start, sel_end = date_range
-    period_days = (sel_end - sel_start).days or 1
+    period_days = (sel_end - sel_start).days + 1  # both ends inclusive
     prior_end = sel_start - timedelta(days=1)
     prior_start = prior_end - timedelta(days=period_days - 1)
     current_range_str = f"{sel_start} to {sel_end}"
     prior_range_str = f"{prior_start} to {prior_end}"
 
-    prior_slice = df[
-        (df["date"].astype(str) >= str(prior_start)) &
-        (df["date"].astype(str) <= str(prior_end))
-    ]
-    # Apply same non-date filters to prior slice
-    if selected_source != "All":
-        prior_slice = prior_slice[prior_slice["source"] == selected_source]
-    if selected_topics:
-        prior_slice = prior_slice[prior_slice["topics_list"].apply(
-            lambda t: any(topic in t for topic in selected_topics)
-        )]
+    prior_slice = matching[matching["date"].between(prior_start, prior_end)]
 else:
     current_range_str = "selected period"
     prior_range_str = "prior period"
@@ -315,30 +294,42 @@ else:
 
 api_key = get_api_key()
 
-# Cache key: regenerate only when the filtered dataset or period changes
-_summary_cache_key = f"{current_range_str}|{total}|{len(prior_slice)}"
+
+@st.cache_data(ttl=24 * 3600, max_entries=200, show_spinner="Generating summary…")
+def generate_summary(prompt: str, _api_key: str) -> dict:
+    """Ask Claude for the summary. Cached by prompt and shared by all visitors."""
+    message = anthropic.Anthropic(api_key=_api_key).messages.create(
+        model=MODEL_NAME,
+        max_tokens=1024,
+        messages=[{"role": "user", "content": prompt}],
+    )
+    text = next(block.text for block in message.content if block.type == "text")
+    return json.loads(re.search(r"\{.*\}", text, re.DOTALL).group(0))
+
 
 def render_summary_card(data: dict) -> None:
-    """Render the structured JSON summary as an infographic card."""
+    """Render the structured JSON summary as an infographic card.
+
+    Values are escaped: they are model output based on public review text.
+    """
+    def text(source: dict, key: str) -> str:
+        return escape(str(source.get(key, "")))
+
     snap_col, change_col = st.columns([3, 2])
     with snap_col:
         st.markdown(
-            f"<div style='font-size:1.1rem;font-weight:700;color:#2d2d2d'>{data.get('snapshot','')}</div>",
+            f"<div style='font-size:1.1rem;font-weight:700;color:#2d2d2d'>{text(data, 'snapshot')}</div>",
             unsafe_allow_html=True,
         )
     with change_col:
         st.markdown(
-            f"<div style='font-size:0.85rem;color:#5f6971;text-align:right;padding-top:4px'>{data.get('vs_prior','')}</div>",
+            f"<div style='font-size:0.85rem;color:#5f6971;text-align:right;padding-top:4px'>{text(data, 'vs_prior')}</div>",
             unsafe_allow_html=True,
         )
 
-    # Derive colour scheme from the negative % in the snapshot string
-    import re as _re2
-    _neg_match = _re2.search(r"(\d+)%\s*negative", data.get("snapshot", ""))
-    _neg_pct = int(_neg_match.group(1)) if _neg_match else 50
     PILL_COLOURS = (
         ["#166534", "#15803d", "#16a34a"]   # greens — positive-leaning period
-        if _neg_pct < 25
+        if neg_pct < 25
         else ["#9d131f", "#c0392b", "#e67e22"]  # reds/amber — negative-leaning
     )
     issues = data.get("top_issues", [])
@@ -348,8 +339,8 @@ def render_summary_card(data: dict) -> None:
         pills_html += (
             f"<div style='background:{bg};color:#fff;border-radius:4px;"
             f"padding:6px 12px;font-size:0.82rem;line-height:1.3'>"
-            f"<strong>{issue.get('topic','')} ({issue.get('count','')})</strong>"
-            f"<br>{issue.get('detail','')}</div>"
+            f"<strong>{text(issue, 'topic')} ({text(issue, 'count')})</strong>"
+            f"<br>{text(issue, 'detail')}</div>"
         )
     pills_html += "</div>"
     st.markdown(pills_html, unsafe_allow_html=True)
@@ -359,14 +350,14 @@ def render_summary_card(data: dict) -> None:
         st.markdown(
             f"<div style='background:#fff3cd;border-left:4px solid #e6a817;"
             f"border-radius:4px;padding:10px 14px;font-size:0.85rem;color:#2d2d2d'>"
-            f"⚠️ <strong>Key change</strong><br>{data.get('key_change','')}</div>",
+            f"⚠️ <strong>Key change</strong><br>{text(data, 'key_change')}</div>",
             unsafe_allow_html=True,
         )
     with right:
         st.markdown(
             f"<div style='background:#eff3e8;border-left:4px solid #486a14;"
             f"border-radius:4px;padding:10px 14px;font-size:0.85rem;color:#2d2d2d'>"
-            f"💡 <strong>Recommendation</strong><br>{data.get('recommendation','')}</div>",
+            f"💡 <strong>Recommendation</strong><br>{text(data, 'recommendation')}</div>",
             unsafe_allow_html=True,
         )
 
@@ -381,37 +372,15 @@ else:
         f"against prior period **{prior_range_str}** ({len(prior_slice)} reviews)"
     )
 
-    # Auto-generate on first load or when the period/data changes; button forces refresh
-    if (
-        "summary_data" not in st.session_state
-        or st.session_state.get("summary_cache_key") != _summary_cache_key
-    ):
-        current_stats = period_stats(filtered)
-        prior_stats = period_stats(prior_slice)
-        prompt = build_summary_prompt(current_stats, prior_stats, current_range_str, prior_range_str)
-        client = anthropic.Anthropic(api_key=api_key)
-        with st.spinner("Generating summary…"):
-            msg = client.messages.create(
-                model="claude-haiku-4-5-20251001",
-                max_tokens=400,
-                messages=[{"role": "user", "content": prompt}],
-            )
-        raw = msg.content[0].text.strip()
-        import re as _re
-        _match = _re.search(r"\{.*\}", raw, _re.DOTALL)
-        try:
-            st.session_state["summary_data"] = json.loads(_match.group(0) if _match else raw)
-            st.session_state["summary_cache_key"] = _summary_cache_key
-        except Exception:
-            st.markdown(raw)
-            st.session_state.pop("summary_data", None)
-
+    prompt = build_summary_prompt(
+        period_stats(filtered), period_stats(prior_slice), current_range_str, prior_range_str
+    )
     if st.button("↺ Refresh", type="secondary"):
-        st.session_state.pop("summary_data", None)
-        st.rerun()
-
-    if "summary_data" in st.session_state:
-        render_summary_card(st.session_state["summary_data"])
+        generate_summary.clear(prompt, api_key)
+    try:
+        render_summary_card(generate_summary(prompt, api_key))
+    except Exception as exc:  # the rest of the dashboard works without the summary
+        st.warning(f"The AI summary is unavailable right now ({type(exc).__name__}).")
 
 st.divider()
 
@@ -438,8 +407,8 @@ with col1:
             labels={"week": "", "count": "Reviews", "sentiment": "Sentiment"},
             barmode="stack",
         )
-        fig.update_layout(margin=dict(t=10, b=0), height=300, legend=dict(orientation="h", y=1.1))
-        st.plotly_chart(fig, use_container_width=True)
+        fig.update_layout(margin=dict(t=50, b=0), height=300, legend=dict(orientation="h", y=1.02, yanchor="bottom"))
+        st.plotly_chart(fig, width="stretch")
     else:
         st.info("No data for selected filters.")
 
@@ -456,7 +425,7 @@ with col2:
             textposition="outside",
         ))
         fig.update_layout(margin=dict(t=10, b=0), height=300, showlegend=False, yaxis_title="Reviews")
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, width="stretch")
     else:
         st.info("No data.")
 
@@ -468,12 +437,9 @@ col3, col4 = st.columns([2, 1])
 
 with col3:
     st.subheader("Topics breakdown")
-    topic_rows = []
-    for _, row in filtered.iterrows():
-        for topic in row["topics_list"]:
-            topic_rows.append({"topic": topic, "sentiment": row["sentiment"]})
-    if topic_rows:
-        topic_df = pd.DataFrame(topic_rows)
+    topic_df = filtered[["topics_list", "sentiment"]].explode("topics_list")
+    topic_df = topic_df.rename(columns={"topics_list": "topic"})
+    if not topic_df.empty:
         topic_sentiment = (
             topic_df.groupby(["topic", "sentiment"])
             .size()
@@ -492,8 +458,8 @@ with col3:
             labels={"topic": "", "count": "Reviews", "sentiment": "Sentiment"},
             barmode="stack",
         )
-        fig.update_layout(margin=dict(t=10, b=0), height=350, legend=dict(orientation="h", y=1.1))
-        st.plotly_chart(fig, use_container_width=True)
+        fig.update_layout(margin=dict(t=50, b=0), height=350, legend=dict(orientation="h", y=1.02, yanchor="bottom"))
+        st.plotly_chart(fig, width="stretch")
     else:
         st.info("No data.")
 
@@ -514,7 +480,7 @@ with col4:
             hole=0.45,
         )
         fig.update_layout(margin=dict(t=10, b=0), height=350, legend=dict(orientation="h", y=-0.1))
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, width="stretch")
     else:
         st.info("No data.")
 
@@ -540,7 +506,7 @@ table["Topics"] = table["Topics"].apply(lambda t: ", ".join(t))
 
 st.dataframe(
     table,
-    use_container_width=True,
+    width="stretch",
     height=400,
     column_config={
         "★": st.column_config.NumberColumn(format="%d ★"),

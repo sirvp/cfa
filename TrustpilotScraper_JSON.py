@@ -4,6 +4,9 @@
 # coverage, we paginate each star-rating filter (1–5) separately, giving up to 5×10×20 = 1000
 # reviews. Reviews are deduplicated by ID and filtered to the requested date window.
 
+import os
+import sys
+
 import requests
 from bs4 import BeautifulSoup
 import json
@@ -29,7 +32,9 @@ def fetch_page(business_slug, page, stars=None):
     if stars is not None:
         params["stars"] = stars
     url = f"https://www.trustpilot.com/review/{business_slug}"
-    response = requests.get(url, params=params, headers=HEADERS)
+    response = requests.get(url, params=params, headers=HEADERS, timeout=30)
+    if response.status_code == 403:
+        sys.exit("Trustpilot blocked the request with a bot challenge (HTTP 403).")
     response.raise_for_status()
 
     soup = BeautifulSoup(response.text, "html.parser")
@@ -87,7 +92,11 @@ for stars in [1, 2, 3, 4, 5]:
 # Sort newest first to match the scraping order intent
 reviews.sort(key=lambda r: r["date"], reverse=True)
 
+if not reviews:
+    sys.exit("Trustpilot returned no reviews.")
+
 # Save to JSON
+os.makedirs("Reviews", exist_ok=True)
 since_date_str = since_date.strftime("%Y-%m-%d")
 json_file = f"Reviews/UtilityCompany_Trustpilot_Reviews_{since_date_str}_{period}days.json"
 

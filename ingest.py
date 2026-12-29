@@ -9,9 +9,9 @@ Example:
     python ingest.py Reviews/UtilityCompany_Playstore_Reviews_2025-10-07_180days.json PlayStore
     python ingest.py Reviews/UtilityCompany_Trustpilot_Reviews_2025-10-07_180days.json Trustpilot
 
-On first run all reviews in the file are ingested and a cursor is written.
-On subsequent runs only reviews newer than the cursor date are inserted,
-and duplicates (matched by source + SHA-256 review_id) are skipped.
+Every review in the file is compared with the database and only new ones are
+inserted. There is no date cursor: stores publish some reviews late, and a
+cursor would skip those for good.
 """
 
 import argparse
@@ -19,69 +19,16 @@ import hashlib
 import json
 import logging
 import sqlite3
-import sys
 from datetime import datetime, timezone
 
-from config import DB_PATH
+from config import DB_PATH, SOURCES
+from db import get_db_connection, initialise_db
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(message)s",
 )
 logger = logging.getLogger(__name__)
-
-
-# ---------------------------------------------------------------------------
-# Database helpers
-# ---------------------------------------------------------------------------
-
-
-def get_db_connection(db_path: str) -> sqlite3.Connection:
-    """Open a SQLite connection with WAL mode and Row factory enabled.
-
-    Args:
-        db_path: Filesystem path to the SQLite database file.
-
-    Returns:
-        An open sqlite3.Connection instance.
-    """
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    return conn
-
-
-def initialise_db(conn: sqlite3.Connection) -> None:
-    """Create the raw_reviews and ingestion_cursors tables if they do not exist.
-
-    Safe to call on every run — uses CREATE TABLE IF NOT EXISTS.
-
-    Args:
-        conn: An open SQLite connection.
-    """
-    conn.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS raw_reviews (
-            id           INTEGER PRIMARY KEY AUTOINCREMENT,
-            source       TEXT    NOT NULL,
-            review_id    TEXT    NOT NULL,
-            author       TEXT,
-            rating       INTEGER,
-            body         TEXT,
-            app_version  TEXT,
-            date_posted  TEXT    NOT NULL,
-            ingested_at  TEXT    NOT NULL,
-            is_processed INTEGER NOT NULL DEFAULT 0,
-            UNIQUE(source, review_id)
-        );
-
-        CREATE TABLE IF NOT EXISTS ingestion_cursors (
-            source            TEXT PRIMARY KEY,
-            last_fetched_date TEXT NOT NULL
-        );
-        """
-    )
-    conn.commit()
 
 
 # ---------------------------------------------------------------------------
@@ -220,59 +167,32 @@ def normalise_trustpilot(raw: dict) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Cursor management
-# ---------------------------------------------------------------------------
-
-
-def get_cursor_date(conn: sqlite3.Connection, source: str) -> str | None:
-    """Return the last_fetched_date cursor for a given source, or None on first run.
-
-    Args:
-        conn: An open SQLite connection.
-        source: "AppStore" or "PlayStore".
-
-    Returns:
-        ISO 8601 date string if a cursor exists, otherwise None.
-    """
-    row = conn.execute(
-        "SELECT last_fetched_date FROM ingestion_cursors WHERE source = ?", (source,)
-    ).fetchone()
-    return row["last_fetched_date"] if row else None
-
-
-def update_cursor(conn: sqlite3.Connection, source: str, max_date: str) -> None:
-    """Upsert the ingestion cursor for a source to the most recent date seen.
-
-    Args:
-        conn: An open SQLite connection.
-        source: "AppStore" or "PlayStore".
-        max_date: ISO 8601 string of the most recent date_posted ingested.
-    """
-    conn.execute(
-        "INSERT OR REPLACE INTO ingestion_cursors (source, last_fetched_date) VALUES (?, ?)",
-        (source, max_date),
-    )
-
-
-# ---------------------------------------------------------------------------
 # Deduplication + insertion
 # ---------------------------------------------------------------------------
 
 
-def review_exists(conn: sqlite3.Connection, source: str, review_id: str) -> bool:
-    """Check whether a review already exists in raw_reviews.
+def review_exists(conn: sqlite3.Connection, normalised: dict, review_id: str) -> bool:
+    """Check whether a review is already stored.
+
+    Matches on review_id, or on the same author and text posted within 12 hours:
+    files scraped by older versions carry local-time stamps, which gives the
+    same review a different ID.
 
     Args:
         conn: An open SQLite connection.
-        source: "AppStore" or "PlayStore".
+        normalised: Output of a normalise_*() function.
         review_id: SHA-256 hash of the review.
-
-    Returns:
-        True if the (source, review_id) pair is already in the table.
     """
     row = conn.execute(
-        "SELECT 1 FROM raw_reviews WHERE source = ? AND review_id = ? LIMIT 1",
-        (source, review_id),
+        """
+        SELECT 1 FROM raw_reviews WHERE source = :source AND review_id = :review_id
+        UNION ALL
+        SELECT 1 FROM raw_reviews
+        WHERE source = :source AND author = :author AND body = :body
+          AND ABS(julianday(date_posted) - julianday(:date_posted)) < 0.5
+        LIMIT 1
+        """,
+        {**normalised, "review_id": review_id},
     ).fetchone()
     return row is not None
 
@@ -345,84 +265,47 @@ def load_json_file(file_path: str) -> list:
 # ---------------------------------------------------------------------------
 
 
-def ingest_source(file_path: str, source: str, conn: sqlite3.Connection) -> int:
-    """Ingest reviews from a JSON file for a given source.
+NORMALISERS = {
+    "AppStore": normalise_appstore,
+    "PlayStore": normalise_playstore,
+    "Trustpilot": normalise_trustpilot,
+}
 
-    Steps:
-    1. Load the JSON file.
-    2. Fetch the cursor date (None on first run — ingest everything).
-    3. For each review: compute ID, normalise, apply cursor filter,
-       check for duplicates, insert.
-    4. Update the cursor to the maximum date_posted seen.
-    5. Commit and return the count of newly inserted reviews.
+
+def ingest_source(file_path: str, source: str, conn: sqlite3.Connection) -> int:
+    """Insert the reviews in a JSON file that are not in the database yet.
 
     Args:
         file_path: Path to the source JSON file.
-        source: "AppStore" or "PlayStore".
+        source: A key of config.SOURCES.
         conn: An open SQLite connection.
 
     Returns:
         Number of reviews newly inserted in this run.
     """
-    logger.info("Loading %s from %s", source, file_path)
     records = load_json_file(file_path)
-    logger.info("Loaded %d records from file", len(records))
+    logger.info("Loaded %d %s records from %s", len(records), source, file_path)
 
-    cursor_date = get_cursor_date(conn, source)
-    if cursor_date:
-        logger.info("Cursor date for %s: %s (skipping older reviews)", source, cursor_date)
-    else:
-        logger.info("No cursor found for %s — ingesting all reviews", source)
-
-    inserted = 0
-    skipped_old = 0
-    skipped_dup = 0
-    max_date: str | None = None
-
-    if source == "AppStore":
-        normalise = normalise_appstore
-    elif source == "PlayStore":
-        normalise = normalise_playstore
-    else:
-        normalise = normalise_trustpilot
-
+    normalise = NORMALISERS[source]
+    inserted = duplicates = malformed = 0
     for raw in records:
         try:
-            review_id = compute_review_id(source, raw)
             normalised = normalise(raw)
-            date_posted = normalised["date_posted"]
-
-            # Cursor filter: skip reviews that are not newer than the last run
-            if cursor_date and date_posted <= cursor_date:
-                skipped_old += 1
+            review_id = compute_review_id(source, raw)
+            if review_exists(conn, normalised, review_id):
+                duplicates += 1
                 continue
-
-            # Deduplication: skip reviews already in the database
-            if review_exists(conn, source, review_id):
-                skipped_dup += 1
-                continue
-
             insert_review(conn, normalised, review_id)
             inserted += 1
-
-            if max_date is None or date_posted > max_date:
-                max_date = date_posted
-
         except Exception as exc:
+            malformed += 1
             logger.warning("Skipping malformed record: %s — %r", exc, raw)
 
-    if inserted > 0 and max_date:
-        update_cursor(conn, source, max_date)
-        logger.info("Cursor updated to %s", max_date)
-
     conn.commit()
-    logger.info(
-        "%s: inserted=%d  skipped_old=%d  skipped_dup=%d",
-        source,
-        inserted,
-        skipped_old,
-        skipped_dup,
-    )
+    logger.info("%s: inserted=%d  duplicates=%d  malformed=%d",
+                source, inserted, duplicates, malformed)
+    if records and malformed == len(records):
+        raise ValueError(f"Every {source} record in {file_path} was malformed")
     return inserted
 
 
@@ -439,7 +322,7 @@ def main() -> None:
     parser.add_argument("file_path", help="Path to the review JSON file")
     parser.add_argument(
         "source",
-        choices=["AppStore", "PlayStore", "Trustpilot"],
+        choices=list(SOURCES),
         help="Source identifier matching the JSON schema",
     )
     args = parser.parse_args()

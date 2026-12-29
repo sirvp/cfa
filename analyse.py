@@ -16,77 +16,20 @@ Requires environment variable: ANTHROPIC_API_KEY
 
 import json
 import logging
-import re
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 import anthropic
 
-from config import ANTHROPIC_API_KEY, BATCH_SIZE, DB_PATH, MODEL_NAME, TOPICS
+from config import ANTHROPIC_API_KEY, BATCH_SIZE, DB_PATH, MAX_WORKERS, MODEL_NAME, TOPICS
+from db import get_db_connection, initialise_db
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(message)s",
 )
 logger = logging.getLogger(__name__)
-
-
-# ---------------------------------------------------------------------------
-# Database helpers (duplicated from ingest.py for standalone runnability)
-# ---------------------------------------------------------------------------
-
-
-def get_db_connection(db_path: str) -> sqlite3.Connection:
-    """Open a SQLite connection with WAL mode and Row factory enabled.
-
-    Args:
-        db_path: Filesystem path to the SQLite database file.
-
-    Returns:
-        An open sqlite3.Connection instance.
-    """
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    return conn
-
-
-def initialise_db(conn: sqlite3.Connection) -> None:
-    """Create raw_reviews (if needed) and the insights table if they do not exist.
-
-    Safe to call on every run — uses CREATE TABLE IF NOT EXISTS.
-
-    Args:
-        conn: An open SQLite connection.
-    """
-    conn.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS raw_reviews (
-            id           INTEGER PRIMARY KEY AUTOINCREMENT,
-            source       TEXT    NOT NULL,
-            review_id    TEXT    NOT NULL,
-            author       TEXT,
-            rating       INTEGER,
-            body         TEXT,
-            app_version  TEXT,
-            date_posted  TEXT    NOT NULL,
-            ingested_at  TEXT    NOT NULL,
-            is_processed INTEGER NOT NULL DEFAULT 0,
-            UNIQUE(source, review_id)
-        );
-
-        CREATE TABLE IF NOT EXISTS insights (
-            review_id    TEXT NOT NULL,
-            source       TEXT NOT NULL,
-            topics       TEXT NOT NULL,
-            sentiment    TEXT NOT NULL,
-            insight      TEXT NOT NULL,
-            processed_at TEXT NOT NULL,
-            PRIMARY KEY (review_id, source)
-        );
-        """
-    )
-    conn.commit()
 
 
 # ---------------------------------------------------------------------------
@@ -172,7 +115,7 @@ def call_claude(client: anthropic.Anthropic, prompt: str) -> str:
         max_tokens=256,
         messages=[{"role": "user", "content": prompt}],
     )
-    return message.content[0].text
+    return next(block.text for block in message.content if block.type == "text")
 
 
 def parse_claude_response(raw_text: str) -> dict:
@@ -311,10 +254,10 @@ def process_batch(
 ) -> tuple[int, int]:
     """Process one batch of unprocessed reviews.
 
-    Each review is handled individually. A failure (API error, parse error)
-    is logged and counted but does not abort the rest of the batch.
-    Commits to the database after each successful review so that a mid-batch
-    crash does not roll back already-processed rows.
+    Claude is called in parallel; database writes stay on this thread. A failure
+    on one review is logged and counted but does not abort the batch, except for
+    an invalid API key, which would fail every review. Commits after each review
+    so a crash does not lose finished work.
 
     Args:
         client: An initialised Anthropic client.
@@ -324,28 +267,32 @@ def process_batch(
     Returns:
         A (success_count, failure_count) tuple.
     """
+    def analyse_one(row) -> dict:
+        return parse_claude_response(
+            call_claude(client, build_prompt(row["body"] or "", row["rating"]))
+        )
+
     success = 0
     failure = 0
 
-    for row in batch:
-        review_id = row["review_id"]
-        source = row["source"]
-        try:
-            prompt = build_prompt(row["body"] or "", row["rating"])
-            raw = call_claude(client, prompt)
-            parsed = parse_claude_response(raw)
-            write_insight(conn, review_id, source, parsed)
-            mark_processed(conn, review_id, source)
-            conn.commit()
-            success += 1
-        except Exception as exc:
-            logger.error(
-                "Failed to process review_id=%s source=%s: %s",
-                review_id,
-                source,
-                exc,
-            )
-            failure += 1
+    with ThreadPoolExecutor(MAX_WORKERS) as pool:
+        futures = [(row, pool.submit(analyse_one, row)) for row in batch]
+        for row, future in futures:
+            try:
+                parsed = future.result()
+                write_insight(conn, row["review_id"], row["source"], parsed)
+                mark_processed(conn, row["review_id"], row["source"])
+                conn.commit()
+                success += 1
+            except anthropic.AuthenticationError:
+                pool.shutdown(wait=False, cancel_futures=True)
+                raise
+            except Exception as exc:
+                logger.error(
+                    "Failed to process review_id=%s source=%s: %s",
+                    row["review_id"], row["source"], exc,
+                )
+                failure += 1
 
     return success, failure
 
@@ -355,7 +302,7 @@ def process_batch(
 # ---------------------------------------------------------------------------
 
 
-def run_analysis(conn: sqlite3.Connection, client: anthropic.Anthropic) -> None:
+def run_analysis(conn: sqlite3.Connection, client: anthropic.Anthropic) -> tuple[int, int]:
     """Fetch all unprocessed reviews and process them in batches.
 
     Logs total success and failure counts after all batches complete.
@@ -363,6 +310,9 @@ def run_analysis(conn: sqlite3.Connection, client: anthropic.Anthropic) -> None:
     Args:
         conn: An open SQLite connection.
         client: An initialised Anthropic client.
+
+    Returns:
+        A (success_count, failure_count) tuple.
     """
     rows = fetch_unprocessed_reviews(conn)
     total = len(rows)
@@ -370,7 +320,7 @@ def run_analysis(conn: sqlite3.Connection, client: anthropic.Anthropic) -> None:
 
     if total == 0:
         logger.info("Nothing to process.")
-        return
+        return 0, 0
 
     total_success = 0
     total_failure = 0
@@ -398,6 +348,7 @@ def run_analysis(conn: sqlite3.Connection, client: anthropic.Anthropic) -> None:
         total_success,
         total_failure,
     )
+    return total_success, total_failure
 
 
 # ---------------------------------------------------------------------------

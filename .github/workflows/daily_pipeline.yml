@@ -26,15 +26,16 @@ jobs:
           python-version: '3.12'
 
       # ── 3. Restore reviews.db from cache ──────────────────────────────────
-      # The DB holds the ingestion cursors and all processed insights.
+      # The DB holds all processed insights. If the cache is ever lost, the pipeline
+      # rebuilds it from data/reviews_analysed.csv.
       # Caching it means only *new* reviews are ingested and analysed each day,
       # keeping API costs minimal. The cache key rotates each run; restore-keys
       # falls back to the most recent previous cache if no exact match exists.
       - name: Restore reviews.db cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: reviews.db
-          key: reviews-db-${{ github.run_id }}
+          key: reviews-db-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             reviews-db-
 
@@ -58,7 +59,16 @@ jobs:
       - name: Run pipeline
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-        run: python run_pipeline.py
+        shell: bash
+        run: python run_pipeline.py 2>&1 | tee logs/pipeline.log   # bash sets pipefail
+
+      # Saved even when the run fails, so finished analyses are not paid for twice
+      - name: Save reviews.db cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: reviews.db
+          key: reviews-db-${{ github.run_id }}-${{ github.run_attempt }}
 
       # ── 7. Upload logs as artifact (retained for 30 days) ─────────────────
       - name: Upload pipeline log
