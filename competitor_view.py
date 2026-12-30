@@ -14,9 +14,19 @@ import streamlit as st
 from app_ratings import week_start, weekly_new_ratings
 from config import OWN_COMPANY, RATED_APPS, RATINGS_DAILY_CSV, RATINGS_WEEKLY_CSV
 
-# Colour-blind-checked order. A company keeps its colour whatever is filtered.
-PALETTE = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]
-COLOURS = dict(zip(RATED_APPS, PALETTE))
+# Based on each company's brand colour, adjusted so all pairs stay distinguishable
+# with colour blindness. E.ON Next, EDF and Fuse Energy all use red-orange: the
+# largest (E.ON) keeps it, EDF gets its navy and Fuse Energy gets amber.
+BRAND_COLOURS = {
+    "ScottishPower": "#00a457",
+    "Octopus Energy": "#f050d0",
+    "British Gas": "#0092f5",
+    "E.ON Next": "#d01a05",
+    "Fuse Energy": "#f2a600",
+    "EDF": "#1f4ba8",
+}
+# A company added to RATED_APPS is grey until it gets a colour above
+COLOURS = {company: BRAND_COLOURS.get(company, "#7a7a7a") for company in RATED_APPS}
 
 STORES = {"Both stores": None, "App Store": "AppStore", "Google Play": "PlayStore"}
 PERIODS = {"Last 3 months": 13, "Last 6 months": 26, "All": None}
