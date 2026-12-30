@@ -309,8 +309,13 @@ week,company,store,avg_rating,reviews
 2026-12-21,Octopus Energy,PlayStore,1.8667,15
 2026-12-21,ScottishPower,AppStore,5.0,1
 2026-12-21,ScottishPower,PlayStore,4.0455,22
-2026-12-28,British Gas,PlayStore,1.0,2
-2026-12-28,E.ON Next,PlayStore,2.0,1
-2026-12-28,EDF,PlayStore,1.0,1
-2026-12-28,Octopus Energy,PlayStore,1.0,2
-2026-12-28,ScottishPower,PlayStore,5.0,1
+2026-12-28,British Gas,PlayStore,1.0,6
+2026-12-28,E.ON Next,AppStore,1.0,1
+2026-12-28,E.ON Next,PlayStore,2.5,2
+2026-12-28,EDF,AppStore,1.0,1
+2026-12-28,EDF,PlayStore,1.5,2
+2026-12-28,Fuse Energy,AppStore,5.0,1
+2026-12-28,Fuse Energy,PlayStore,5.0,2
+2026-12-28,Octopus Energy,AppStore,3.5,2
+2026-12-28,Octopus Energy,PlayStore,1.8571,7
+2026-12-28,ScottishPower,PlayStore,5.0,2
