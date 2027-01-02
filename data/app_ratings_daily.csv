@@ -47,3 +47,15 @@ date,company,store,avg_rating,ratings
 2027-01-01,Octopus Energy,PlayStore,4.246542,47877
 2027-01-01,ScottishPower,AppStore,4.78738,96057
 2027-01-01,ScottishPower,PlayStore,4.817722,103914
+2027-01-02,British Gas,AppStore,4.51182,17305
+2027-01-02,British Gas,PlayStore,3.8417015,14348
+2027-01-02,E.ON Next,AppStore,4.815,53004
+2027-01-02,E.ON Next,PlayStore,4.3985972,17064
+2027-01-02,EDF,AppStore,4.54652,200205
+2027-01-02,EDF,PlayStore,4.320151,54580
+2027-01-02,Fuse Energy,AppStore,4.81397,1231
+2027-01-02,Fuse Energy,PlayStore,4.7615385,1326
+2027-01-02,Octopus Energy,AppStore,4.82747,274951
+2027-01-02,Octopus Energy,PlayStore,4.2457995,47883
+2027-01-02,ScottishPower,AppStore,4.787,96218
+2027-01-02,ScottishPower,PlayStore,4.817465,103997
